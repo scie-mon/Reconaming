@@ -17,7 +17,7 @@ if len(outgroups) != 1:
     raise SystemExit('Expected exactly one outgroup in selected inputs.')
 outgroup = outgroups[0]
 
-tree = Tree(args.tree, format=1)
+tree = Tree(args.tree, format=0)
 leaves = set(tree.get_leaf_names())
 expected = focal | {outgroup}
 missing = expected - leaves
@@ -27,10 +27,12 @@ if missing:
 if extra:
     raise SystemExit('Unexpected species in inferred tree: ' + ', '.join(sorted(extra)))
 
-tree.set_outgroup(tree & outgroup)
-tree.prune(sorted(focal), preserve_branch_length=True)
-if set(tree.get_leaf_names()) != focal:
+outgroup_tip = tree & outgroup
+tree.set_outgroup(outgroup_tip)
+ingroup, = outgroup_tip.get_sisters()
+ingroup.detach()
+if set(ingroup.get_leaf_names()) != focal:
     raise SystemExit('Pruned tree does not contain exactly the required focal species.')
 if len(focal) < 2:
     raise SystemExit('At least two focal species are required after outgroup pruning.')
-tree.write(outfile=args.output, format=1, format_root_node=True)
+ingroup.write(outfile=args.output, format=0, format_root_node=False)

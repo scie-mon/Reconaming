@@ -1,0 +1,6 @@
+species_id	input_file	input_type	role
+pulex	test/.test-data/chromosomes/NC_060020.1.fna	genome	focal
+magna	test/.test-data/chromosomes/CM058171.1.fna	genome	focal
+sinensis	test/.test-data/chromosomes/CM023190.1.fna	genome	focal
+carinata	test/.test-data/chromosomes/NC_081333.1.fna	genome	focal
+Simocephalus	test/.test-data/chromosomes/CM082768.1.fna	genome	outgroup
