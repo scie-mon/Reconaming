@@ -81,64 +81,65 @@ These tags match the image names configured in `nextflow.config`:
 Run the pipeline with `-profile docker`. Alternative image names require
 corresponding changes to these configuration parameters.
 
-#### Singularity/Apptainer
+#### Apptainer/Singularity
 
-The locally built Docker images can be converted to SIF files with
-Apptainer. On a machine with access to those images and the Docker daemon,
+For users to which Docker is not available the locally built Docker images can be converted to SIF files with
+`containers/build-sif.sh`. On a machine with access to those images and the Docker daemon,
 run:
 
 ```bash
-apptainer build reconaming-species-tree.sif \
-  docker-daemon:reconaming-species-tree:dev
-
-apptainer build reconaming-gene-tree.sif \
-  docker-daemon:reconaming-gene-tree:0.1.0
-
-apptainer build reconaming-generax.sif \
-  docker-daemon:reconaming-generax:2.0.4
-
-apptainer build reconaming-core.sif \
-  docker-daemon:reconaming-core:6.2
+bash containers/build-sif.sh             # Apptainer (default)
 ```
-
-For Singularity installations, replace `apptainer` with `singularity`.
-
-The SIF files can then be transferred to the execution system.
-Specify their absolute paths in a configuration file, for example
-`containers.config`:
-
-```groovy
-params {
-    species_tree_container = '/path/to/reconaming-species-tree.sif'
-    gene_tree_container    = '/path/to/reconaming-gene-tree.sif'
-    generax_container      = '/path/to/reconaming-generax.sif'
-    reconaming_container   = '/path/to/reconaming-core.sif'
-}
+or
+```bash
+bash containers/build-sif.sh singularity # Singularity
 ```
+Run the command for your chosen runtime. The helper writes all four SIF
+files to `containers/`
 
-Run the pipeline with that configuration and the supplied profile:
+Select `apptainer` or `singularity` as the Nextflow profile, for example:
 
 ```bash
-nextflow run main.nf -profile singularity -c containers.config [options]
+nextflow run main.nf -profile apptainer [options]
 ```
-
-On HPC systems, the SIF paths must be accessible from the compute nodes.
 
 ### Run the bundled test dataset
 
-The repository includes small integration-test datasets under `test/`, including a species-tree-inference case in `test/spec_tree/` and supplied-species-tree cases in `test/provide_spec_tree/`. These datasets include test genome FASTA files, a GFF3, a species-input table, and—where relevant—outgroup genes or a supplied species tree.
+The bundled test suite tests Reconaming on an ionotropic receptor (IR) gene family in datasets of four and seven species. The test uses only one representative chromosome per species. The cases start from either representative protein sequences or genome sequences with gene annotations, and use either an inferred or a supplied species tree. The annotation cases also test manual isoform selection and how naming assignments from the four-species analysis carry forward into the seven-species analysis.
 
-The following is the intended smoke-test pattern. Run it in a new output directory after setting process_cpus in nextflow.config:
+From the repository root, run the four functional tests with the wrapper. Docker is the default:
 
 ```bash
-nextflow run main.nf \
-  -profile docker \
-  --sequence_inputs test/spec_tree/test_species_tree_inputs.tsv \
-  --annotation test/spec_tree/merged.rev0.gff3 \
-  --outgroup_genes test/spec_tree/outgroup_genes.txt \
-  --revision_tag test_rev_001 \
-  --outdir results_test
+python run_functional_tests.py
 ```
+
+To use a SIF profile, pass `--profile apptainer` or `--profile singularity`, for example:
+
+```bash
+python run_functional_tests.py --profile apptainer
+```
+
+The wrapper requires Python, Nextflow, and the selected runtime. Docker uses
+the configured Docker images; the SIF profiles use the four files in `containers/`. It checks the required local inputs under `test/.test-data/` and runs a chromosome preparation helper only if a required file is missing or empty. For a fresh test suite, the configured output directories must be empty or absent.
+
+A test suite makes five Nextflow invocations across these four cases. Each case uses its config under `test/config/` and the selected container profile. The wrapper handles both A1 phases automatically. The default outputs are under `test_runs/P1`, `test_runs/A1`, `test_runs/A2`, and `test_runs/P2`.
+
+| Case | Input route | Species tree | What the case exercises |
+| --- | --- | --- | --- |
+| P1 | Representative proteins | Inferred | Protein input with species-tree inference. |
+| A1 | Annotations, four species | Supplied | First verifies the expected stop with the blank isoform-selection template; then resumes with `test/selection/isoform_selection_4_species.tsv` to complete naming. |
+| A2 | Annotations, seven species | Inferred | Runs once with the completed seven-species selection table and requires the revision registry produced by A1. |
+| P2 | Representative proteins | Supplied | Protein input with a supplied species tree. |
+
+To relaunch an existing suite, including cases that already passed, add `-resume` and keep the original profile. For Docker:
+
+```bash
+python run_functional_tests.py -resume
+```
+
+The wrapper records the Nextflow session for each case or phase in `.nextflow/reconaming-functional-tests/state.json`. It passes the relevant session ID to Nextflow, which reuses eligible tasks and reruns the rest. Cases that never started launch normally. If the wrapper already verified A1’s initial stop, it goes directly to the completed-table phase. Keep the checkpoint, Nextflow history and cache under `.nextflow/`, and the `work/` directory to reuse completed tasks. Without a wrapper checkpoint, start without `-resume`.
+
+Nextflow resume and revision carry-forward are separate: `-resume` reuses task outputs, whereas `revision_registry` supplies historical naming assignments. With the default test configs, A2 reads `test_runs/A1/reconaming/a1_manual/revision_registry_a1_manual.csv` and writes its own registry under `test_runs/A2/reconaming/a2_manual/`. The same principle applies to P2.
 
 ## Quick start
 

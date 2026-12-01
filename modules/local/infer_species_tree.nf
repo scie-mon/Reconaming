@@ -53,7 +53,7 @@ process RUN_BUSCO_PHYLOGENOMICS {
     script:
     """
     mkdir BUSCO_results
-    for result in ${busco_dirs}; do cp -aL "\$result" "BUSCO_results/\$(basename "\$result")"; done
+    for result in ${busco_dirs}; do cp -RL "\$result" "BUSCO_results/\$(basename "\$result")"; done
     # Only the concatenated alignment and partitions are consumed downstream.
     BUSCO_phylogenomics.py -i BUSCO_results -o busco_phylogenomics --supermatrix_only -t ${task.cpus}
     """

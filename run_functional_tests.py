@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Run Reconaming's four noninteractive functional tests."""
 
+import argparse
 import csv
+import fcntl
+import json
 import os
 from pathlib import Path
 import re
@@ -10,10 +13,13 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 
 
 ROOT = Path(__file__).resolve().parent
 LOCAL_DATA = (ROOT / "test/.test-data").resolve()
+STATE_DIR = ROOT / ".nextflow/reconaming-functional-tests"
+STATE_FILE = STATE_DIR / "state.json"
 CASES = ("p1", "a1", "a2", "p2")
 ROUTES = {
     "p1": ("protein", "inferred"),
@@ -67,13 +73,28 @@ def preflight_local_data():
             if path.is_relative_to(LOCAL_DATA):
                 required.setdefault(path, set()).add(cases)
 
-    missing = [
-        f"{path.relative_to(ROOT)} ({', '.join(sorted(cases))})"
-        for path, cases in sorted(required.items())
-        if not path.is_file() or path.stat().st_size == 0
-    ]
+    def unavailable_inputs():
+        return [
+            f"{path.relative_to(ROOT)} ({', '.join(sorted(cases))})"
+            for path, cases in sorted(required.items())
+            if not path.is_file() or path.stat().st_size == 0
+        ]
+
+    missing = unavailable_inputs()
     if missing:
-        raise RuntimeError("Missing or empty local data:\n  " + "\n  ".join(missing))
+        say("Missing or empty local data:\n  " + "\n  ".join(missing))
+        say("Preparing test chromosomes with test/prep/prepare_chromosomes.py")
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "test/prep/prepare_chromosomes.py"),
+             "--data-dir", str(LOCAL_DATA)],
+            cwd=ROOT, stdin=subprocess.DEVNULL,
+        )
+        if result.returncode:
+            raise RuntimeError(f"Test data preparation failed (exit {result.returncode})")
+        missing = unavailable_inputs()
+        if missing:
+            raise RuntimeError("Still missing or empty after preparation:\n  "
+                               + "\n  ".join(missing))
     say(f"Local data: {len(required)} required file(s) present under test/.test-data/")
 
 
@@ -85,18 +106,30 @@ def setting(text, key):
     return match.group(2) if match else None
 
 
-def preflight():
-    for executable in ("nextflow", "docker"):
+SIF_IMAGES = {
+    "reconaming_container": "reconaming-core.sif",
+    "species_tree_container": "reconaming-species-tree.sif",
+    "gene_tree_container": "reconaming-gene-tree.sif",
+    "generax_container": "reconaming-generax.sif",
+}
+
+
+def preflight(profile):
+    for executable in ("nextflow", profile):
         if not shutil.which(executable):
             raise RuntimeError(f"{executable} not found on PATH")
 
     preflight_local_data()
     say("\n\n")
-    info = subprocess.run(["docker", "info"], cwd=ROOT, stdin=subprocess.DEVNULL,
-                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-    if info.returncode:
-        raise RuntimeError(f"Docker is not reachable: {info.stderr.strip()}")
-    say("Docker daemon: reachable")
+    if profile == "docker":
+        info = subprocess.run(["docker", "info"], cwd=ROOT, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        if info.returncode:
+            raise RuntimeError(f"Docker is not reachable: {info.stderr.strip()}")
+        say("Docker daemon: reachable")
+
+    else:
+        say(f"Container runtime: {profile}")
 
     say("\n\n")
     defaults = (ROOT / "nextflow.config").read_text(encoding="utf-8")
@@ -112,10 +145,27 @@ def preflight():
         for key in IMAGE_PARAMS:
             if key == "species_tree_container" and ROUTES[case][1] != "inferred":
                 continue
-            image = setting(config, key) or setting(defaults, key)
+            image = setting(config, key)
+            if not image:
+                image = (setting(defaults, key) if profile == "docker"
+                         else str(ROOT / "containers" / SIF_IMAGES[key]))
             if not image:
                 raise RuntimeError(f"{case}: couldn't read configured image {key}")
             images.add(image)
+
+    if profile != "docker":
+        unavailable = []
+        for image in sorted(images):
+            path = ROOT / image
+            if (not path.is_file() or not os.access(path, os.R_OK)
+                    or path.stat().st_size == 0):
+                unavailable.append(str(path))
+            else:
+                say(f"{profile} image: {path}")
+        if unavailable:
+            raise RuntimeError("Missing, empty or unreadable SIF images: " + ", ".join(unavailable)
+                               + "; see containers/build-sif.sh")
+        return outputs
 
     missing = []
     for image in sorted(images):
@@ -136,12 +186,51 @@ def check_clean(outdir):
         raise RuntimeError(f"Move existing results aside before testing: {outdir}")
 
 
-def invoke(case, phase, *, resume=False):
+def save_state(state):
+    temporary = STATE_FILE.with_suffix(".tmp")
+    with temporary.open("w", encoding="utf-8") as handle:
+        json.dump(state, handle, indent=2)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    temporary.replace(STATE_FILE)
+
+
+def recorded_session(attempt):
+    if attempt.get("session"):
+        return attempt["session"]
+    result = subprocess.run(["nextflow", "log"], cwd=ROOT, stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True)
+    if result.returncode:
+        raise RuntimeError(f"Cannot read Nextflow history: {result.stderr.strip()}")
+    sessions = set()
+    for line in result.stdout.splitlines():
+        match = re.search(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", line, re.I)
+        if match and attempt["name"] in line[:match.start()].split():
+            sessions.add(match.group())
+    if len(sessions) > 1:
+        raise RuntimeError(f"Ambiguous Nextflow session for {attempt['name']}")
+    return next(iter(sessions), None)
+
+
+def invoke(case, phase, state, *, fallback=None, selected=False):
+    record = state["cases"][case]
+    phases = record["phases"]
+    previous = phases.get(phase)
+    session = recorded_session(previous) if previous else None
+    if previous and not session and not fallback:
+        # A launch can be interrupted before Nextflow registers it.
+        check_clean(Path(record["outdir"]))
+    session = session or fallback
+    name = f"reconaming_{phase.replace('-', '_')}_{uuid.uuid4().hex}"
+    log = STATE_DIR / f"{name}.log"
     cfg = config_path(case).relative_to(ROOT)
-    argv = ["nextflow", "run", "main.nf", "-c", str(cfg), "-profile", "docker"]
-    if resume:
-        argv += ["-resume", "--selection_table",
-                 "test/selection/isoform_selection_4_species.tsv"]
+    argv = ["nextflow", "-log", str(log), "run", "main.nf", "-c", str(cfg),
+            "-profile", state["profile"], "-name", name]
+    if session:
+        argv += ["-resume", session]
+    if selected:
+        argv += ["--selection_table", "test/selection/isoform_selection_4_species.tsv"]
 
     say("\n\n")
     say(f"=== {phase.upper()} ===")
@@ -151,9 +240,10 @@ def invoke(case, phase, *, resume=False):
     say(shlex.join(argv))
     time.sleep(3)
     say("\n\n")
+    attempt = phases[phase] = {"name": name, "session": session}
+    save_state(state)
     result = subprocess.run(argv, cwd=ROOT, stdin=subprocess.DEVNULL)
     say("\n\n")
-    log = ROOT / ".nextflow.log"
     say(f"{phase}: Nextflow exit code {result.returncode}; log: {log.name}")
     if result.returncode and phase != "a1-initial":
         raise RuntimeError(f"{phase}: Nextflow exited with code {result.returncode}")
@@ -162,6 +252,10 @@ def invoke(case, phase, *, resume=False):
     expected = f"Resolved routes: {mode} input; {tree} species tree"
     if expected not in text:
         raise RuntimeError(f"{phase}: expected route not found in {log.name}: {expected}")
+    attempt["session"] = recorded_session(attempt)
+    if not attempt["session"]:
+        raise RuntimeError(f"No session found in Nextflow history for {name}")
+    save_state(state)
     return result.returncode, text
 
 
@@ -228,32 +322,81 @@ def check_bundle(bundle, mode):
                 raise RuntimeError(f"No GFF3 feature rows in {path}")
 
 
-def run_case(case, outdir, bundle):
-    check_clean(outdir)
+def run_case(case, outdir, bundle, state):
+    record = state["cases"][case]
+    phases = record["phases"]
+    if not phases:
+        check_clean(outdir)
     if case == "a1":
-        rc, text = invoke(case, "a1-initial")
-        check_a1_stop(rc, text, outdir, bundle)
-        invoke(case, "a1-resume", resume=True)
+        if not record.get("initial_verified"):
+            rc, text = invoke(case, "a1-initial", state)
+            check_a1_stop(rc, text, outdir, bundle)
+            record["initial_verified"] = True
+            save_state(state)
+        invoke(case, "a1-resume", state, selected=True,
+               fallback=phases["a1-initial"]["session"])
     else:
-        invoke(case, case)
+        invoke(case, case, state)
     check_bundle(bundle, ROUTES[case][0])
     say(f"PASS {case.upper()}: {bundle}")
 
 
-def main():
+def suite(resume, profile):
     try:
-        outputs = preflight()
-        for outdir, _ in outputs.values():
-            check_clean(outdir)
-    except (OSError, RuntimeError, csv.Error) as exc:
+        outputs = preflight(profile)
+        layout = {case: {"outdir": str(outdir.resolve()),
+                         "bundle": str(bundle.resolve())}
+                  for case, (outdir, bundle) in outputs.items()}
+        if resume:
+            if not STATE_FILE.is_file():
+                raise RuntimeError("No wrapper checkpoint; -resume cannot adopt older runs")
+            state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if state["version"] != 1 or state["root"] != str(ROOT):
+                raise RuntimeError("Incompatible wrapper checkpoint")
+            saved_profile = state.get("profile", "docker")
+            if saved_profile != profile:
+                raise RuntimeError(f"Checkpoint uses {saved_profile}, not {profile}; "
+                                   "start a fresh suite with clean outputs to switch runtimes")
+            state["profile"] = profile
+            for case, paths in layout.items():
+                record = state["cases"][case]
+                old_outdir = record["outdir"]
+                new_outdir = paths["outdir"]
+
+                if not record["phases"] or old_outdir != new_outdir:
+                    check_clean(Path(new_outdir))
+
+                if any(record[key] != value for key, value in paths.items()):
+                    say(f"{case.upper()}: output location or revision tag changed; "
+                        "keeping the recorded Nextflow session")
+                    record.update(paths)
+
+            save_state(state)
+        else:
+            for outdir, _ in outputs.values():
+                check_clean(outdir)
+            state = {"version": 1, "root": str(ROOT), "profile": profile, "cases": {
+                case: {**paths, "phases": {}} for case, paths in layout.items()
+            }}
+            save_state(state)
+    except (OSError, RuntimeError, csv.Error, ValueError, KeyError, TypeError) as exc:
         say(f"Preflight failed: {exc}")
         return 1
 
     failed = []
     for case in CASES:
         try:
-            run_case(case, *outputs[case])
-        except (OSError, RuntimeError, csv.Error) as exc:
+            if case == "a2":
+                if "A1" in failed:
+                    raise RuntimeError("A2 requires A1 to pass in this suite invocation")
+                registry, = outputs["a1"][1].glob("revision_registry_*.csv")
+                cfg = config_path(case).read_text(encoding="utf-8")
+                configured = setting(cfg, "revision_registry")
+                if not configured or (ROOT / configured).resolve() != registry.resolve():
+                    raise RuntimeError(f"A2 revision_registry must point to {registry}")
+                require_nonempty(registry)
+            run_case(case, *outputs[case], state)
+        except (OSError, RuntimeError, csv.Error, ValueError) as exc:
             failed.append(case.upper())
             say(f"FAIL {case.upper()}: {exc}")
     say("\n\n")
@@ -261,6 +404,26 @@ def main():
     if failed:
         say("Failed cases: " + ", ".join(failed))
     return int(bool(failed))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-resume", "--resume", action="store_true",
+                        help="relaunch cases using their recorded Nextflow sessions")
+    parser.add_argument("--profile", choices=("docker", "apptainer", "singularity"),
+                        default="docker", help="Nextflow container profile (default: docker)")
+    args = parser.parse_args()
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        with (STATE_DIR / "lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return suite(args.resume, args.profile)
+    except BlockingIOError:
+        say("Another functional-test wrapper is running")
+        return 1
+    except OSError as exc:
+        say(f"Cannot open wrapper state: {exc}")
+        return 1
 
 
 if __name__ == "__main__":
