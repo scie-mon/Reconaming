@@ -442,7 +442,7 @@ The registry preserves these historical associations. An old assignment remains 
 
 Every run must have a `--revision_tag`. Choose a stable, human-readable tag that identifies the round, for example `rev_001`, `rev_002`, or a date-based tag such as `rev_20260924`.
 
-For a first round, omit `--revision_registry`; the core starts a new registry. For a later round, supply the registry produced by the previous accepted round:
+For a first round, omit `--revision_registry`; the core script starts a new registry. For a later round, supply the registry produced by the previous accepted round:
 
 ```bash
 nextflow run main.nf -profile docker \

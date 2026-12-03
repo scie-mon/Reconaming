@@ -4,6 +4,3 @@ work/
 test_runs/
 test/.test-data
 containers/*.sif
-
-/test/.test-data_bak/
-/run_functional_tests.py.bak
